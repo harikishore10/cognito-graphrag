@@ -1,6 +1,7 @@
 import math
 
 import pytest
+
 from app.retrieval.bm25 import BM25Index, BM25Registry, tokenize
 
 

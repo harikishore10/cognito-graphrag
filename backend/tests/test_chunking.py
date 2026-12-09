@@ -1,4 +1,5 @@
 import pytest
+
 from app.ingest.chunking import chunk_document
 
 
@@ -67,3 +68,17 @@ def test_heading_only_and_empty_input_give_no_chunks():
 def test_invalid_sizes_rejected():
     with pytest.raises(ValueError):
         chunk_document("text", words, child_max_tokens=100, parent_max_tokens=50)
+
+
+def test_every_child_is_verbatim_inside_its_parent():
+    paras = ["\n\n".join(" ".join(sentence(j) for j in range(i, i + 3)) for i in range(0, 12, 3))]
+    for overlap in (0, 1, 2):
+        parents = chunk_document(
+            paras[0],
+            words,
+            child_max_tokens=25,
+            parent_max_tokens=70,
+            child_overlap_sentences=overlap,
+        )
+        for p in parents:
+            assert all(c.text in p.text for c in p.children), (overlap, p.text)

@@ -1,13 +1,13 @@
 import asyncio
 
 import pytest
+
 from app.config import Settings
 from app.ingest.extract import ExtractionError, extract
 from app.ingest.pipeline import IngestService
 from app.retrieval.bm25 import BM25Registry
 from app.storage.base import Status
 from app.storage.memory import MemoryStore
-
 from tests.conftest import ARTICLE, article_html
 
 pytestmark = pytest.mark.anyio

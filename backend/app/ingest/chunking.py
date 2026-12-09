@@ -124,15 +124,28 @@ def _pack(
         candidate = current + [unit]
         if current and count_tokens(_join(candidate)) > max_tokens:
             yield _trim(list(current))
-            carried = [u for u in current if u][-overlap:] if overlap else []
-            current = carried + [unit]
+            current = _tail(current, overlap) + [unit]
             # Drop the carried sentences again if they push the group over the limit.
             while len(current) > 1 and count_tokens(_join(current)) > max_tokens:
                 current.pop(0)
+            current = _trim(current)
         else:
             current = candidate
     if any(current):
         yield _trim(current)
+
+
+def _tail(units: list[str], sentences: int) -> list[str]:
+    """The last `sentences` sentences, keeping paragraph breaks so the text stays verbatim."""
+    tail: list[str] = []
+    count = 0
+    for unit in reversed(units):
+        if count == sentences:
+            break
+        tail.append(unit)
+        if unit:
+            count += 1
+    return _trim(tail[::-1]) + ([""] if units and units[-1] == "" and count else [])
 
 
 def _split_oversized(unit: str, count_tokens: TokenCounter, max_tokens: int) -> list[str]:
