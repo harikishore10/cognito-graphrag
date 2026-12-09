@@ -1,5 +1,4 @@
 import pytest
-
 from app.retrieval.fusion import reciprocal_rank_fusion
 
 
