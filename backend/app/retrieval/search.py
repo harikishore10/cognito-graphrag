@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from app.ingest.embedding import Embedder
 from app.retrieval.bm25 import BM25Registry
@@ -42,12 +44,15 @@ class SearchService:
         *,
         candidates: int = 30,
         rrf_k: int = 60,
+        embedding_cache_size: int = 512,
     ) -> None:
         self.store = store
         self.embedder = embedder
         self.bm25 = bm25
         self.candidates = candidates
         self.rrf_k = rrf_k
+        # Query embeddings depend only on the text, so repeated questions skip the model.
+        self._embed_query = lru_cache(maxsize=embedding_cache_size)(self._embed_uncached)
 
     async def search(self, user_id: str, query: str, limit: int = 5) -> list[SearchHit]:
         vector_ids, bm25_ids = await asyncio.gather(
@@ -82,5 +87,8 @@ class SearchService:
         return list(hits.values())
 
     async def _vector(self, user_id: str, query: str) -> list[str]:
-        embedding = await asyncio.to_thread(self.embedder.embed_query, query)
+        embedding = await asyncio.to_thread(self._embed_query, query)
         return await self.store.vector_search(user_id, embedding, self.candidates)
+
+    def _embed_uncached(self, query: str) -> Sequence[float]:
+        return tuple(self.embedder.embed_query(query))
