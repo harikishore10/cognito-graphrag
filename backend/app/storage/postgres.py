@@ -7,11 +7,19 @@ from collections.abc import AsyncIterator, Sequence
 from importlib import resources
 
 import numpy as np
-from app.storage.base import ChunkRecord, Document, IndexedChunk, ParentRecord, Status
 from pgvector.psycopg import register_vector_async
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+
+from app.storage.base import (
+    ChunkHit,
+    ChunkRecord,
+    Document,
+    IndexedChunk,
+    ParentRecord,
+    Status,
+)
 
 _DOC_COLUMNS = """
     d.id::text AS id, d.user_id, d.url, d.title, d.status, d.error, d.content_hash,
@@ -21,8 +29,11 @@ _DOC_COLUMNS = """
 
 
 class PostgresStore:
-    def __init__(self, pool: AsyncConnectionPool) -> None:
+    def __init__(self, pool: AsyncConnectionPool, iterative_scan: bool = False) -> None:
         self._pool = pool
+        # pgvector >= 0.8 can keep scanning the HNSW graph until enough rows pass the
+        # user_id filter. Older versions filter after the scan and may return too few.
+        self._iterative_scan = iterative_scan
 
     @classmethod
     async def connect(cls, url: str, max_size: int = 5) -> PostgresStore:
@@ -36,7 +47,11 @@ class PostgresStore:
             configure=register_vector_async,
         )
         await pool.open(wait=True)
-        return cls(pool)
+        async with pool.connection() as conn:
+            row = await (
+                await conn.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+            ).fetchone()
+        return cls(pool, iterative_scan=_version(row["extversion"]) >= (0, 8))
 
     async def save_source(self, user_id: str, url: str, title: str | None, html: str) -> Document:
         async with self._pool.connection() as conn:
@@ -186,6 +201,68 @@ class PostgresStore:
             ).fetchall()
             return [r["id"] for r in rows]
 
+    async def list_documents(self, user_id: str) -> list[Document]:
+        async with self._pool.connection() as conn:
+            rows = await (
+                await conn.execute(
+                    f"SELECT {_DOC_COLUMNS} FROM documents d WHERE d.user_id = %s "
+                    "ORDER BY d.created_at DESC",
+                    (user_id,),
+                )
+            ).fetchall()
+            return [_document(row) for row in rows]
+
+    async def delete(self, user_id: str, document_id: str) -> bool:
+        if not _is_uuid(document_id):
+            return False
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "DELETE FROM documents WHERE id = %s AND user_id = %s", (document_id, user_id)
+            )
+            return cur.rowcount == 1
+
+    async def vector_search(
+        self, user_id: str, embedding: Sequence[float], limit: int
+    ) -> list[str]:
+        async with self._pool.connection() as conn, conn.transaction():
+            # Candidate list size; must be >= limit or HNSW returns at most ef_search rows.
+            await conn.execute(f"SET LOCAL hnsw.ef_search = {max(100, int(limit) * 2)}")
+            if self._iterative_scan:
+                await conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT id::text AS id FROM chunks
+                    WHERE user_id = %s
+                    ORDER BY embedding <=> %s
+                    LIMIT %s
+                    """,
+                    (user_id, np.asarray(embedding, dtype=np.float32), limit),
+                )
+            ).fetchall()
+            return [r["id"] for r in rows]
+
+    async def fetch_chunks(self, user_id: str, chunk_ids: Sequence[str]) -> dict[str, ChunkHit]:
+        ids = [i for i in chunk_ids if _is_uuid(i)]
+        if not ids:
+            return {}
+        async with self._pool.connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT c.id::text AS chunk_id, c.document_id::text AS document_id,
+                           p.id::text AS parent_id, c.text, p.text AS parent_text, p.section,
+                           d.url, d.title
+                    FROM chunks c
+                    JOIN parent_chunks p ON p.id = c.parent_id
+                    JOIN documents d ON d.id = c.document_id
+                    WHERE c.user_id = %s AND c.id = ANY(%s::uuid[])
+                    """,
+                    (user_id, ids),
+                )
+            ).fetchall()
+            return {row["chunk_id"]: ChunkHit(**row) for row in rows}
+
     async def iter_chunks(self) -> AsyncIterator[IndexedChunk]:
         async with self._pool.connection() as conn, conn.cursor(name="all_chunks") as cur:
             await cur.execute(
@@ -204,9 +281,7 @@ class PostgresStore:
                 f"SELECT {_DOC_COLUMNS} FROM documents d WHERE d.id = %s", (document_id,)
             )
         ).fetchone()
-        if row is None:
-            return None
-        return Document(**{**row, "status": Status(row["status"])})
+        return _document(row) if row else None
 
 
 async def migrate(url: str) -> None:
@@ -237,6 +312,14 @@ async def migrate(url: str) -> None:
                     )
         finally:
             await conn.execute("SELECT pg_advisory_unlock(746_221)")
+
+
+def _document(row: dict) -> Document:
+    return Document(**{**row, "status": Status(row["status"])})
+
+
+def _version(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split(".")[:2] if part.isdigit())
 
 
 def _is_uuid(value: str) -> bool:

@@ -11,11 +11,11 @@ import os
 
 import psycopg
 import pytest
+
 from app.config import Settings
 from app.ingest.pipeline import IngestService
 from app.retrieval.bm25 import BM25Registry
 from app.storage.base import Status
-
 from tests.conftest import ARTICLE, article_html
 
 DB_URL = os.environ.get("COGNITO_TEST_DATABASE_URL")
@@ -128,3 +128,23 @@ async def test_user_isolation_and_bad_ids(store, embedder):
     doc = await store.save_source("u1", URL, None, "<p>x</p>")
     assert await store.get("u2", doc.id) is None
     assert await store.get("u1", "not-a-uuid") is None
+
+
+async def test_hybrid_search_list_and_delete(store, embedder):
+    from app.retrieval.search import SearchService
+
+    svc = service(store, embedder)
+    doc = await svc.save("u1", URL, None, article_html(ARTICLE))
+    other = await svc.save("u2", URL, None, article_html(ARTICLE))
+    await svc.drain()
+    search = SearchService(store, embedder, svc.bm25)
+
+    hits = await search.search("u1", "Cypher declarative language")
+    assert hits and all(h.document_id == doc.id for h in hits)
+    assert "Cypher" in hits[0].text and hits[0].url == URL
+    assert [d.id for d in await store.list_documents("u1")] == [doc.id]
+
+    assert await svc.delete("u1", doc.id)
+    assert await search.search("u1", "Cypher") == []
+    assert await search.search("u2", "Cypher")  # other user's copy untouched
+    assert not await svc.delete("u1", other.id)  # can't delete another user's document

@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
-from app.ingest.pipeline import IngestService
-from app.storage.base import Document, Status
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import AnyHttpUrl, BaseModel, Field
+
+from app.ingest.pipeline import IngestService
+from app.storage.base import Document, Status
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -62,6 +63,17 @@ async def save_document(body: SaveRequest, ingest: Ingest, user_id: UserId) -> D
     title = body.title.strip() if body.title and body.title.strip() else None
     doc = await ingest.save(user_id, str(body.url), title, body.html)
     return DocumentOut.of(doc)
+
+
+@router.get("", response_model=list[DocumentOut])
+async def list_documents(ingest: Ingest, user_id: UserId) -> list[DocumentOut]:
+    return [DocumentOut.of(d) for d in await ingest.store.list_documents(user_id)]
+
+
+@router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_document(document_id: str, ingest: Ingest, user_id: UserId) -> None:
+    if not await ingest.delete(user_id, document_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "document not found")
 
 
 @router.get("/{document_id}", response_model=DocumentOut)
