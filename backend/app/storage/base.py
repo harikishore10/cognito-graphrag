@@ -61,6 +61,20 @@ class IndexedChunk:
     text: str
 
 
+@dataclass(frozen=True)
+class ChunkHit:
+    """A child chunk with the parent and document it belongs to, for search results."""
+
+    chunk_id: str
+    document_id: str
+    parent_id: str
+    text: str
+    parent_text: str
+    section: str | None
+    url: str
+    title: str | None
+
+
 class DocumentStore(Protocol):
     async def save_source(self, user_id: str, url: str, title: str | None, html: str) -> Document:
         """Create the document, or reset an existing one with the same URL, as pending."""
@@ -97,6 +111,24 @@ class DocumentStore(Protocol):
 
     async def unfinished(self) -> list[str]:
         """Ids of documents left pending or processing, e.g. by a crash."""
+        ...
+
+    async def list_documents(self, user_id: str) -> list[Document]:
+        """The user's documents, newest first."""
+        ...
+
+    async def delete(self, user_id: str, document_id: str) -> bool:
+        """Delete a document and its chunks. False if the user has no such document."""
+        ...
+
+    async def vector_search(
+        self, user_id: str, embedding: Sequence[float], limit: int
+    ) -> list[str]:
+        """Ids of the user's chunks nearest to the embedding by cosine distance, nearest first."""
+        ...
+
+    async def fetch_chunks(self, user_id: str, chunk_ids: Sequence[str]) -> dict[str, ChunkHit]:
+        """The user's chunks among chunk_ids, with parent and document. Unknown ids are skipped."""
         ...
 
     def iter_chunks(self) -> AsyncIterator[IndexedChunk]:

@@ -1,0 +1,20 @@
+# Demo corpus: Wikipedia pages chosen to share entities (people, labs, models, techniques),
+# so the knowledge graph has links across documents. One URL per line; '#' starts a comment.
+https://en.wikipedia.org/wiki/Transformer_(deep_learning_architecture)
+https://en.wikipedia.org/wiki/Attention_(machine_learning)
+https://en.wikipedia.org/wiki/BERT_(language_model)
+https://en.wikipedia.org/wiki/Generative_pre-trained_transformer
+https://en.wikipedia.org/wiki/Large_language_model
+https://en.wikipedia.org/wiki/Retrieval-augmented_generation
+https://en.wikipedia.org/wiki/Word_embedding
+https://en.wikipedia.org/wiki/Knowledge_graph
+https://en.wikipedia.org/wiki/Graph_database
+https://en.wikipedia.org/wiki/Neo4j
+https://en.wikipedia.org/wiki/Named-entity_recognition
+https://en.wikipedia.org/wiki/Okapi_BM25
+https://en.wikipedia.org/wiki/Nearest_neighbor_search
+https://en.wikipedia.org/wiki/Hierarchical_navigable_small_world
+https://en.wikipedia.org/wiki/PostgreSQL
+https://en.wikipedia.org/wiki/Google_DeepMind
+https://en.wikipedia.org/wiki/Geoffrey_Hinton
+https://en.wikipedia.org/wiki/Yoshua_Bengio
