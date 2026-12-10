@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     # How many chunks each retriever returns before fusion.
     search_candidates: int = 30
     rrf_k: int = 60
+    # Drop vector hits below this cosine similarity. Off until calibrated on real
+    # embeddings: scripts/evaluate.py prints a suggested value.
+    vector_min_similarity: float | None = None
 
     # Generation (Amazon Bedrock). The model id must be an inference profile for models
     # that require one, e.g. Claude Haiku 4.5. Nova Lite from Mumbai: apac.amazon.nova-lite-v1:0
@@ -43,6 +46,9 @@ class Settings(BaseSettings):
     answer_cache_size: int = 256
     answer_cache_ttl_seconds: int = 3600
     query_embedding_cache_size: int = 512
+
+    # Evaluation judge. Defaults to the answering model; a different one avoids self-grading bias.
+    eval_judge_model_id: str | None = None
 
     # Stand-in for JWT auth until it lands: every request acts as this user.
     dev_user_id: str = "dev"

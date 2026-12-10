@@ -141,7 +141,7 @@ class MemoryStore:
 
     async def vector_search(
         self, user_id: str, embedding: Sequence[float], limit: int
-    ) -> list[str]:
+    ) -> list[tuple[str, float]]:
         scored = [
             (_cosine(embedding, chunk.embedding), chunk.id)
             for document_id, chunks in self.chunks.items()
@@ -149,7 +149,7 @@ class MemoryStore:
             for chunk in chunks
         ]
         scored.sort(key=lambda item: (-item[0], item[1]))
-        return [chunk_id for _, chunk_id in scored[:limit]]
+        return [(chunk_id, similarity) for similarity, chunk_id in scored[:limit]]
 
     async def fetch_chunks(self, user_id: str, chunk_ids: Sequence[str]) -> dict[str, ChunkHit]:
         wanted = set(chunk_ids)

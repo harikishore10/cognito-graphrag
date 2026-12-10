@@ -223,7 +223,7 @@ class PostgresStore:
 
     async def vector_search(
         self, user_id: str, embedding: Sequence[float], limit: int
-    ) -> list[str]:
+    ) -> list[tuple[str, float]]:
         async with self._pool.connection() as conn, conn.transaction():
             # Candidate list size; must be >= limit or HNSW returns at most ef_search rows.
             await conn.execute(f"SET LOCAL hnsw.ef_search = {max(100, int(limit) * 2)}")
@@ -232,15 +232,20 @@ class PostgresStore:
             rows = await (
                 await conn.execute(
                     """
-                    SELECT id::text AS id FROM chunks
-                    WHERE user_id = %s
-                    ORDER BY embedding <=> %s
-                    LIMIT %s
+                    SELECT id::text AS id, 1 - (embedding <=> %(q)s) AS similarity
+                    FROM chunks
+                    WHERE user_id = %(user)s
+                    ORDER BY embedding <=> %(q)s
+                    LIMIT %(limit)s
                     """,
-                    (user_id, np.asarray(embedding, dtype=np.float32), limit),
+                    {
+                        "q": np.asarray(embedding, dtype=np.float32),
+                        "user": user_id,
+                        "limit": limit,
+                    },
                 )
             ).fetchall()
-            return [r["id"] for r in rows]
+            return [(r["id"], float(r["similarity"])) for r in rows]
 
     async def fetch_chunks(self, user_id: str, chunk_ids: Sequence[str]) -> dict[str, ChunkHit]:
         ids = [i for i in chunk_ids if _is_uuid(i)]
