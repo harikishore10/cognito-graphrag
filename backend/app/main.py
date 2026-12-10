@@ -57,6 +57,7 @@ def create_app(
             candidates=settings.search_candidates,
             rrf_k=settings.rrf_k,
             embedding_cache_size=settings.query_embedding_cache_size,
+            min_similarity=settings.vector_min_similarity,
         )
         active_llm = llm or BedrockLLM(
             settings.bedrock_model_id,

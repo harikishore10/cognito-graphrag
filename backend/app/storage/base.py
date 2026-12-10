@@ -123,8 +123,8 @@ class DocumentStore(Protocol):
 
     async def vector_search(
         self, user_id: str, embedding: Sequence[float], limit: int
-    ) -> list[str]:
-        """Ids of the user's chunks nearest to the embedding by cosine distance, nearest first."""
+    ) -> list[tuple[str, float]]:
+        """(chunk id, cosine similarity) for the user's nearest chunks, nearest first."""
         ...
 
     async def fetch_chunks(self, user_id: str, chunk_ids: Sequence[str]) -> dict[str, ChunkHit]:
