@@ -17,12 +17,12 @@ flowchart LR
     API --> NLP[spaCy NER +<br/>relation extraction]
     API --> EMB[bge-small-en-v1.5<br/>embeddings]
     NLP --> NEO[(Neo4j Aura)]
-    EMB --> PGV[(Supabase pgvector)]
-    API --> BM25[BM25 index]
+    EMB --> PGV[(Postgres + pgvector<br/>Amazon RDS)]
+    API --> BM25[BM25 index<br/>in memory, per user]
     NEO --> RRF[Reciprocal Rank Fusion]
     PGV --> RRF
     BM25 --> RRF
-    RRF --> LLM[Gemini Flash]
+    RRF --> LLM[Amazon Bedrock]
     LLM -->|streamed answer| EXT
 ```
 
@@ -34,13 +34,19 @@ flowchart LR
 | spaCy first, LLM as fallback for relations | Most pages are processed without an LLM call. |
 | CPU-bound NLP in a process pool | Saving a page should not block the API. |
 | Answers streamed over SSE | The first words appear before generation finishes. |
+| Parent-child chunks | ~128-token children are embedded and ranked; their ~384-token parents go to the LLM. Precise matching, enough context, and three parents fit the ~1,100-token budget. |
+| Title and section prefixed before embedding | A chunk like "It was released in 2019" stays findable. The stored text is unchanged. |
+| fastembed (ONNX) instead of sentence-transformers | Same bge-small model without PyTorch, so the API runs on a small instance. |
+| BM25 in process memory, Postgres as source of truth | Postgres `ts_rank` is not BM25. Per-user postings are small at this scale and are rebuilt at startup. |
+| The extension sends page HTML, the backend never fetches URLs | Pages behind the user's logins work, and the server makes no outbound requests on a user's behalf. |
+| Save returns 202 at once; processing runs in the background | The raw HTML is stored first, so a crash mid-job is retried at the next startup. A revision number stops a stale job from overwriting a newer save. |
 
 ## Progress
 
 - [x] Rank fusion (`backend/app/retrieval/fusion.py`), with tests
 - [x] API skeleton with `/health`
-- [ ] Save a webpage: extract, chunk, embed
-- [ ] Vector and BM25 retrieval
+- [x] Save a webpage: extract, chunk, embed, store (`POST /documents`)
+- [ ] Vector and BM25 retrieval (BM25 index is built; query endpoint to come)
 - [ ] Entity and relation extraction into Neo4j
 - [ ] Graph retrieval
 - [ ] Streamed answers with sources
@@ -50,18 +56,32 @@ flowchart LR
 
 ## Run it
 
-Requires Python 3.11+.
+Requires Python 3.11+ and, for Postgres, Docker.
 
 ```bash
+docker compose up -d postgres         # optional: without it the API uses an in-memory store
 cd backend
 python -m venv .venv
-.venv\Scripts\activate        # macOS/Linux: source .venv/bin/activate
+.venv\Scripts\activate                # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
+copy .env.example .env                # macOS/Linux: cp .env.example .env
 python -m pytest
 python -m uvicorn app.main:app --reload
 ```
 
-Then open http://127.0.0.1:8000/docs.
+The first start downloads bge-small-en-v1.5 (about 70 MB). Then open http://127.0.0.1:8000/docs.
+
+To run the Postgres integration tests too, set `COGNITO_TEST_DATABASE_URL` to a throwaway database. The tests drop its tables.
+
+### Saving a page
+
+```bash
+curl -X POST http://127.0.0.1:8000/documents -H "Content-Type: application/json" \
+  -d '{"url": "https://example.com/post", "html": "<html>...</html>"}'
+# 202 {"id": "...", "status": "pending", ...}
+curl http://127.0.0.1:8000/documents/<id>
+# {"status": "ready", "chunk_count": 14, ...}
+```
 
 ## Author
 

@@ -1,10 +1,66 @@
 """Cognito API entry point."""
 
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from app.api import documents
+from app.config import Settings, get_settings
+from app.ingest.embedding import Embedder, FastEmbedEmbedder
+from app.ingest.pipeline import IngestService
+from app.retrieval.bm25 import BM25Registry
+from app.storage.base import DocumentStore
+from app.storage.memory import MemoryStore
 from fastapi import FastAPI
 
-app = FastAPI(title="Cognito", version="0.1.0")
+log = logging.getLogger("cognito")
 
 
-@app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def open_store(settings: Settings) -> DocumentStore:
+    if settings.database_url:
+        from app.storage.postgres import PostgresStore
+
+        return await PostgresStore.connect(settings.database_url, settings.db_pool_max_size)
+    log.warning("COGNITO_DATABASE_URL is not set: using an in-memory store, lost on restart")
+    return MemoryStore()
+
+
+def create_app(
+    settings: Settings | None = None,
+    store: DocumentStore | None = None,
+    embedder: Embedder | None = None,
+) -> FastAPI:
+    """Build the app. Tests pass their own store and embedder."""
+    settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        active_store = store or await open_store(settings)
+        active_embedder = embedder or FastEmbedEmbedder(
+            settings.embedding_model, settings.embedding_dim, settings.embedding_batch_size
+        )
+        ingest = IngestService(active_store, active_embedder, BM25Registry(), settings)
+        app.state.settings = settings
+        app.state.ingest = ingest
+        indexed = await ingest.rebuild_bm25()
+        resumed = await ingest.resume_unfinished()
+        log.info("BM25 rebuilt over %d chunks; resumed %d unfinished documents", indexed, resumed)
+        try:
+            yield
+        finally:
+            ingest.shutdown()
+            await active_store.close()
+
+    app = FastAPI(title="Cognito", version="0.2.0", lifespan=lifespan)
+    app.include_router(documents.router)
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return app
+
+
+app = create_app()
