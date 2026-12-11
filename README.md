@@ -1,5 +1,7 @@
 # Cognito
 
+[![CI](https://github.com/harikishore10/cognito-graphrag/actions/workflows/ci.yml/badge.svg)](https://github.com/harikishore10/cognito-graphrag/actions/workflows/ci.yml)
+
 A personal knowledge system built on GraphRAG. Save webpages from a Chrome extension, then search them and ask questions. Answers draw on keyword search, vector search and a knowledge graph together.
 
 > **Status: early development.** The architecture is settled and the build has started. See [Progress](#progress) for what works today.
