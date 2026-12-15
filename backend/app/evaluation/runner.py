@@ -1,7 +1,13 @@
 """Runs the evaluation set against a running API, over HTTP like any client.
 
-Retrieval: every answerable question through /search in each mode, scored at document level.
-Answers: every question through /ask, optionally graded by the judge.
+Retrieval: every question through /search in each mode. Questions with evidence groups are
+scored at page level (see metrics.score_ranking); unanswerable and off-topic questions
+record only whether search returned anything, since nothing there is relevant.
+Answers: every question through /ask (hybrid), optionally graded by the judge.
+
+Summaries are kept per category. There is no score across all categories: a mean over
+single-page lookups and multi-hop questions would hide exactly the differences the
+evaluation exists to measure.
 """
 
 from __future__ import annotations
@@ -9,78 +15,71 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
-from pathlib import Path
+from dataclasses import asdict
+from typing import Any
 
 import httpx
 
-from app.evaluation.judge import Judge
-from app.evaluation.metrics import (
-    average,
-    hit_at_k,
-    ranked_documents,
-    recall_at_k,
-    reciprocal_rank,
+from app.evaluation.dataset import (
+    ANSWERABLE_CATEGORIES,
+    CATEGORIES,
+    EvalQuestion,
 )
+from app.evaluation.judge import Judge
+from app.evaluation.metrics import average, ranked_documents, score_ranking
 
 MODES = ("hybrid", "vector", "bm25")
-KINDS = ("single", "multi", "unanswerable")
-
-
-@dataclass(frozen=True)
-class Item:
-    id: str
-    kind: str
-    question: str
-    reference: str | None
-    relevant_urls: list[str]
-
-
-def load_dataset(path: Path) -> list[Item]:
-    items = [Item(**json.loads(line)) for line in path.read_text().splitlines() if line.strip()]
-    for item in items:
-        if item.kind not in KINDS:
-            raise ValueError(f"{item.id}: unknown kind {item.kind!r}")
-        if (item.kind == "unanswerable") != (item.reference is None):
-            raise ValueError(f"{item.id}: only unanswerable questions may lack a reference")
-    return items
+MAX_DEPTH = 20  # the most results /search returns
 
 
 def evaluate_retrieval(
-    client: httpx.Client, items: Sequence[Item], modes: Sequence[str] = MODES, k: int = 5
-) -> list[dict]:
+    client: httpx.Client,
+    questions: Sequence[EvalQuestion],
+    modes: Sequence[str] = MODES,
+    k: int = 5,
+    depth: int = MAX_DEPTH,
+) -> list[dict[str, Any]]:
+    """One row per question and mode. ``depth`` results are fetched so ranks beyond k
+    (the last required page of a multi-hop question, say) are still known."""
+    if not 1 <= k <= depth <= MAX_DEPTH:
+        raise ValueError(f"need 1 <= k <= depth <= {MAX_DEPTH}, got k={k}, depth={depth}")
     rows = []
-    for item in items:
-        if not item.relevant_urls:
-            continue
-        relevant = set(item.relevant_urls)
+    for q in questions:
+        grades = q.grades()
         for mode in modes:
-            r = client.post("/search", json={"query": item.question, "limit": 20, "mode": mode})
+            r = client.post("/search", json={"query": q.question, "limit": depth, "mode": mode})
             r.raise_for_status()
             ranked = ranked_documents([hit["url"] for hit in r.json()["results"]])
-            rows.append(
-                {
-                    "id": item.id,
-                    "kind": item.kind,
-                    "mode": mode,
-                    "hit": hit_at_k(ranked, relevant, k),
-                    "recall": recall_at_k(ranked, relevant, k),
-                    "rr": reciprocal_rank(ranked, relevant),
-                    "ranked": ranked[:k],
-                }
-            )
+            row: dict[str, Any] = {
+                "id": q.id,
+                "category": q.category,
+                "mode": mode,
+                "returned": len(ranked),
+                "ranked": [{"url": url, "grade": grades.get(url, 0)} for url in ranked],
+            }
+            if q.evidence_groups:
+                row["groups"] = len(q.evidence_groups)
+                row.update(asdict(score_ranking(ranked, q.evidence_groups, q.supporting_urls, k)))
+            rows.append(row)
     return rows
 
 
-def top_similarities(client: httpx.Client, items: Sequence[Item]) -> list[dict]:
+def top_similarities(client: httpx.Client, questions: Sequence[EvalQuestion]) -> list[dict]:
     """Best vector similarity per question, for answerable and unanswerable alike."""
     rows = []
-    for item in items:
-        r = client.post("/search", json={"query": item.question, "limit": 1, "mode": "vector"})
+    for q in questions:
+        r = client.post("/search", json={"query": q.question, "limit": 1, "mode": "vector"})
         r.raise_for_status()
         results = r.json()["results"]
         sims = [m["similarity"] for m in results[0]["matched"]] if results else []
-        rows.append({"id": item.id, "kind": item.kind, "top": max(sims) if sims else None})
+        rows.append(
+            {
+                "id": q.id,
+                "category": q.category,
+                "answerable": q.answerable,
+                "top": max(sims) if sims else None,
+            }
+        )
     return rows
 
 
@@ -88,9 +87,9 @@ def suggest_threshold(similarities: Sequence[dict]) -> dict:
     """A min-similarity that keeps ~95% of answerable questions' best match and, if the two
     groups separate, sits halfway to the highest-scoring unanswerable question."""
     answerable = sorted(s["top"] for s in similarities
-                        if s["kind"] != "unanswerable" and s["top"] is not None)  # fmt: skip
+                        if s["answerable"] and s["top"] is not None)  # fmt: skip
     unanswerable = [s["top"] for s in similarities
-                    if s["kind"] == "unanswerable" and s["top"] is not None]  # fmt: skip
+                    if not s["answerable"] and s["top"] is not None]  # fmt: skip
     if not answerable or not unanswerable:
         return {"suggested": None, "reason": "need both answerable and unanswerable questions"}
     keep_95 = answerable[int(0.05 * len(answerable))]
@@ -107,13 +106,13 @@ def suggest_threshold(similarities: Sequence[dict]) -> dict:
 
 def evaluate_answers(
     client: httpx.Client,
-    items: Sequence[Item],
+    questions: Sequence[EvalQuestion],
     judge: Judge | None = None,
     progress: Callable[[str], None] = lambda _: None,
 ) -> list[dict]:
     rows = []
-    for item in items:
-        r = client.post("/ask", json={"question": item.question})
+    for q in questions:
+        r = client.post("/ask", json={"question": q.question})
         r.raise_for_status()
         events = parse_sse(r.text)
         sources = next((d["sources"] for e, d in events if e == "sources"), [])
@@ -121,10 +120,10 @@ def evaluate_answers(
         done = next((d for e, d in events if e == "done"), None)
         error = next((d["message"] for e, d in events if e == "error"), None)
         row = {
-            "id": item.id,
-            "kind": item.kind,
-            "question": item.question,
-            "reference": item.reference,
+            "id": q.id,
+            "category": q.category,
+            "question": q.question,
+            "reference": q.reference,
             "answer": answer,
             "sources": [{"n": s["n"], "url": s["url"], "text": s["text"]} for s in sources],
             "citations": done["citations"] if done else [],
@@ -134,12 +133,28 @@ def evaluate_answers(
         }
         if judge is not None and error is None:
             verdict = asyncio.run(
-                judge.judge(item.question, answer, [s["text"] for s in sources], item.reference)
+                judge.judge(q.question, answer, [s["text"] for s in sources], q.reference)
             )
             row["verdict"] = asdict(verdict)
+        if not q.answerable:
+            row["abstention"] = abstention(row)
         rows.append(row)
-        progress(f"{item.id} {'ERROR ' + error if error else 'ok'}")
+        progress(f"{q.id} {'ERROR ' + error if error else 'ok'}")
     return rows
+
+
+def abstention(row: dict) -> str | None:
+    """How an unanswerable question was handled: 'abstained', 'answered' (a false answer)
+    or None when it cannot be told. No sources means the API's fixed no-sources reply, so
+    that is an abstention without a judge; otherwise the judge's refusal check decides."""
+    if row.get("error"):
+        return None
+    if not row["sources"]:
+        return "abstained"
+    declined = (row.get("verdict") or {}).get("declined")
+    if declined is None:
+        return None
+    return "abstained" if declined else "answered"
 
 
 def summarise(
@@ -152,62 +167,110 @@ def summarise(
     if similarities:
         summary["similarity_threshold"] = suggest_threshold(similarities)
     for mode in dict.fromkeys(r["mode"] for r in retrieval):
-        by_kind = {}
-        for kind in ("all", "single", "multi"):
-            rows = [r for r in retrieval if r["mode"] == mode and kind in ("all", r["kind"])]
+        by_category = {}
+        for category in CATEGORIES:
+            rows = [r for r in retrieval if r["mode"] == mode and r["category"] == category]
             if rows:
-                by_kind[kind] = {
-                    "n": len(rows),
-                    f"hit@{k}": average([r["hit"] for r in rows]),
-                    f"recall@{k}": average([r["recall"] for r in rows]),
-                    "mrr": average([r["rr"] for r in rows]),
-                }
-        summary["retrieval"][mode] = by_kind
+                by_category[category] = _retrieval_entry(rows, k)
+        summary["retrieval"][mode] = by_category
 
-    if answers:
-        for kind in ("all", *KINDS):
-            rows = [a for a in answers if kind in ("all", a["kind"])]
-            if not rows:
-                continue
-            verdicts = [a.get("verdict") or {} for a in rows]
-            latencies = sorted(a["latency_ms"] for a in rows if a["latency_ms"] is not None)
-            entry = {
-                "n": len(rows),
-                "errors": sum(1 for a in rows if a["error"]),
-                "faithfulness": average([v.get("faithfulness") for v in verdicts]),
-                "correctness": average([v.get("correctness") for v in verdicts]),
-                "cited_rate": average([1.0 if a["citations"] else 0.0 for a in rows]),
-                "p50_latency_ms": latencies[len(latencies) // 2] if latencies else None,
-            }
-            declined = [v["declined"] for v in verdicts if v.get("declined") is not None]
-            if declined:
-                entry["declined_rate"] = average([1.0 if d else 0.0 for d in declined])
-            summary["answers"][kind] = entry
+    for category in CATEGORIES:
+        rows = [a for a in answers if a["category"] == category]
+        if rows:
+            summary["answers"][category] = _answer_entry(rows)
     return summary
+
+
+def _retrieval_entry(rows: Sequence[dict], k: int) -> dict:
+    scored = [r for r in rows if "recall" in r]
+    entry: dict[str, Any] = {"n": len(rows)}
+    if not scored:
+        # Nothing is relevant: the useful signal is whether search came back empty,
+        # which sends /ask down its no-sources path without a model call.
+        entry["empty_retrieval_rate"] = average([0.0 if r["returned"] else 1.0 for r in rows])
+        return entry
+    entry.update(
+        {
+            f"hit@{k}": average([r["hit"] for r in scored]),
+            f"recall@{k}": average([r["recall"] for r in scored]),
+            f"precision@{k}": average([r["precision"] for r in scored]),
+            "mrr": average([r["reciprocal_rank"] for r in scored]),
+            f"ndcg@{k}": average([r["ndcg"] for r in scored]),
+        }
+    )
+    if any(r["groups"] > 1 for r in scored):
+        multi = [r for r in scored if r["groups"] > 1]
+        found = [r["last_required_rank"] for r in multi if r["last_required_rank"] is not None]
+        entry[f"all_required@{k}"] = average([r["all_required"] for r in multi])
+        entry["all_required_found_rate"] = average(
+            [0.0 if r["last_required_rank"] is None else 1.0 for r in multi]
+        )
+        entry["mean_last_required_rank"] = average(found)
+        entry["n_multi_group"] = len(multi)
+    return entry
+
+
+def _answer_entry(rows: Sequence[dict]) -> dict:
+    latencies = sorted(a["latency_ms"] for a in rows if a["latency_ms"] is not None)
+    entry: dict[str, Any] = {
+        "n": len(rows),
+        "errors": sum(1 for a in rows if a["error"]),
+        "p50_latency_ms": latencies[len(latencies) // 2] if latencies else None,
+    }
+    if rows[0]["category"] in ANSWERABLE_CATEGORIES:
+        verdicts = [a.get("verdict") or {} for a in rows]
+        entry["faithfulness"] = average([v.get("faithfulness") for v in verdicts])
+        entry["correctness"] = average([v.get("correctness") for v in verdicts])
+        entry["cited_rate"] = average([1.0 if a["citations"] else 0.0 for a in rows])
+    else:
+        outcomes = [a.get("abstention") for a in rows]
+        decided = [o for o in outcomes if o is not None]
+        entry["abstention_rate"] = average([1.0 if o == "abstained" else 0.0 for o in decided])
+        entry["false_answer_rate"] = average([1.0 if o == "answered" else 0.0 for o in decided])
+        entry["undetermined"] = len(outcomes) - len(decided)
+    return entry
 
 
 def markdown(summary: dict) -> str:
     k = summary["k"]
-    lines = [
-        f"### Retrieval (document level, k={k})",
-        "",
-        f"| Mode | Questions | Hit@{k} | Recall@{k} | MRR | Recall@{k} multi-page |",
-        "|---|---|---|---|---|---|",
+    lines = [f"### Retrieval (page level, k={k})"]
+    metrics = [
+        f"hit@{k}",
+        f"recall@{k}",
+        f"precision@{k}",
+        "mrr",
+        f"ndcg@{k}",
+        f"all_required@{k}",
+        "mean_last_required_rank",
     ]
-    for mode, kinds in summary["retrieval"].items():
-        overall, multi = kinds.get("all", {}), kinds.get("multi", {})
-        lines.append(
-            f"| {mode} | {overall.get('n')} | {_fmt(overall.get(f'hit@{k}'))} | "
-            f"{_fmt(overall.get(f'recall@{k}'))} | {_fmt(overall.get('mrr'))} | "
-            f"{_fmt(multi.get(f'recall@{k}'))} |"
-        )
+    for category in CATEGORIES:
+        modes = {m: c[category] for m, c in summary["retrieval"].items() if category in c}
+        if not modes:
+            continue
+        n = next(iter(modes.values()))["n"]
+        if category not in ANSWERABLE_CATEGORIES:
+            lines += ["", f"**{category}** (n={n}): share of questions where search returned "
+                      "nothing: " + ", ".join(f"{m} {_fmt(e.get('empty_retrieval_rate'))}"
+                                              for m, e in modes.items())]  # fmt: skip
+            continue
+        shown = [m for m in metrics if any(m in e for e in modes.values())]
+        lines += [
+            "",
+            f"**{category}** (n={n})",
+            "",
+            "| Mode | " + " | ".join(shown) + " |",
+            "|---" * (len(shown) + 1) + "|",
+        ]
+        for mode, e in modes.items():
+            lines.append(f"| {mode} | " + " | ".join(_fmt(e.get(m)) for m in shown) + " |")
+
     calibration = summary.get("similarity_threshold")
     if calibration and calibration.get("suggested") is not None:
         verdict = "groups separate" if calibration["separated"] else "groups overlap"
         lines += [
             "",
             f"Vector similarity of the best match: answerable p05 {calibration['answerable_p05']}"
-            f", off-topic max {calibration['unanswerable_max']} ({verdict}). "
+            f", unanswerable max {calibration['unanswerable_max']} ({verdict}). "
             f"Suggested COGNITO_VECTOR_MIN_SIMILARITY={calibration['suggested']}",
         ]
     if summary["answers"]:
@@ -215,14 +278,18 @@ def markdown(summary: dict) -> str:
             "",
             "### Answers (hybrid)",
             "",
-            "| Questions | n | Faithfulness | Correctness | Cited | Declined | p50 latency |",
-            "|---|---|---|---|---|---|---|",
+            "| Category | n | Faithfulness | Correctness | Cited | Abstained | False answer "
+            "| Undetermined | p50 latency |",
+            "|---|---|---|---|---|---|---|---|---|",
         ]
-        for kind, a in summary["answers"].items():
+        for category, a in summary["answers"].items():
+            latency = a["p50_latency_ms"]
             lines.append(
-                f"| {kind} | {a['n']} | {_fmt(a['faithfulness'])} | {_fmt(a['correctness'])} | "
-                f"{_fmt(a['cited_rate'])} | {_fmt(a.get('declined_rate'))} | "
-                f"{a['p50_latency_ms'] if a['p50_latency_ms'] is not None else '–'} ms |"
+                f"| {category} | {a['n']} | {_fmt(a.get('faithfulness'))} | "
+                f"{_fmt(a.get('correctness'))} | {_fmt(a.get('cited_rate'))} | "
+                f"{_fmt(a.get('abstention_rate'))} | {_fmt(a.get('false_answer_rate'))} | "
+                f"{a.get('undetermined', '–')} | "
+                f"{'–' if latency is None else f'{latency} ms'} |"
             )
     return "\n".join(lines)
 
@@ -250,5 +317,7 @@ def parse_sse(body: str) -> list[tuple[str, dict]]:
     return events
 
 
-def _fmt(value: float | None) -> str:
-    return "–" if value is None else f"{value:.2f}"
+def _fmt(value: float | int | None) -> str:
+    if value is None:
+        return "–"
+    return f"{value:.2f}"

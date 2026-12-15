@@ -16,6 +16,30 @@ TokenCounter = Callable[[str], int]
 _HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 # Split after . ! or ? followed by whitespace and an uppercase letter, digit or quote.
 _SENTENCE_END = re.compile(r"(?<=[.!?])[\"')\]]?\s+(?=[\"'(\[]?[A-Z0-9])")
+# A list item or table row: kept on its own line rather than split into sentences.
+_LINE_ITEM = re.compile(r"\s*([-*+|]|\d+[.)])\s")
+
+
+class _Unit(str):
+    """A sentence, list item or table row, or a piece of one that was cut on whitespace.
+
+    `line_item` is decided once per source block in _block_units: True for every unit of
+    a list or table block, False for every unit of prose. Any subset of a paragraph (a
+    parent, or a child inside it) is then joined the same way, even when a prose sentence
+    happens to start like "3) " or a piece of a split row is a lone "|".
+
+    `gap` is set only on a piece after the first of a split unit: the whitespace that came
+    before it, so consecutive pieces rejoin to the exact original text. None otherwise.
+    """
+
+    gap: str | None
+    line_item: bool
+
+    def __new__(cls, text: str, line_item: bool, gap: str | None = None) -> _Unit:
+        unit = super().__new__(cls, text)
+        unit.line_item = line_item
+        unit.gap = gap
+        return unit
 
 
 @dataclass
@@ -92,10 +116,10 @@ def _sections(text: str) -> Iterator[tuple[str | None, list[str]]]:
 def _block_units(block: str) -> list[str]:
     lines = block.splitlines()
     # Lists and tables: one line per unit, splitting sentences would mangle them.
-    if all(re.match(r"\s*([-*+|]|\d+[.)])\s", line) for line in lines):
-        return [line.strip() for line in lines if line.strip()]
+    if all(_LINE_ITEM.match(line) for line in lines):
+        return [_Unit(line.strip(), line_item=True) for line in lines if line.strip()]
     flat = " ".join(line.strip() for line in lines)
-    return [s.strip() for s in _SENTENCE_END.split(flat) if s.strip()]
+    return [_Unit(s.strip(), line_item=False) for s in _SENTENCE_END.split(flat) if s.strip()]
 
 
 def _trim(units: list[str]) -> list[str]:
@@ -149,17 +173,33 @@ def _tail(units: list[str], sentences: int) -> list[str]:
 
 
 def _split_oversized(unit: str, count_tokens: TokenCounter, max_tokens: int) -> list[str]:
+    """Cut a unit over max_tokens into pieces on whitespace.
+
+    Each piece is an exact slice of the unit, and remembers the whitespace before it, so
+    _join restores the original text (repeated spaces, tabs) wherever pieces meet again.
+    """
     if unit == "" or count_tokens(unit) <= max_tokens:
         return [unit]
-    pieces, current = [], []
-    for word in unit.split():
-        if current and count_tokens(" ".join(current + [word])) > max_tokens:
-            pieces.append(" ".join(current))
-            current = []
-        current.append(word)
-    if current:
-        pieces.append(" ".join(current))
-    return pieces
+    spans: list[tuple[int, int]] = []  # (start, end) of each piece in the unit
+    for word in re.finditer(r"\S+", unit):
+        if spans and count_tokens(unit[spans[-1][0] : word.end()]) > max_tokens:
+            spans.append(word.span())
+        elif spans:
+            spans[-1] = (spans[-1][0], word.end())
+        else:
+            spans.append(word.span())
+    # A unit that is itself a piece (split again at the child level) passes on its gap.
+    first_gap = unit.gap if isinstance(unit, _Unit) else None
+    line_item = _is_line_item(unit)
+    return [
+        _Unit(unit[start:end], line_item, first_gap if i == 0 else unit[spans[i - 1][1] : start])
+        for i, (start, end) in enumerate(spans)
+    ]
+
+
+def _is_line_item(unit: str) -> bool:
+    # Never re-detected from the text: only _block_units knows what block a unit came from.
+    return isinstance(unit, _Unit) and unit.line_item
 
 
 def _join(units: list[str]) -> str:
@@ -178,7 +218,13 @@ def _join(units: list[str]) -> str:
 
 
 def _join_paragraph(units: list[str]) -> str:
-    # List items and table rows keep their own lines.
-    if all(re.match(r"([-*+|]|\d+[.)])\s", u) for u in units):
-        return "\n".join(units)
-    return " ".join(units)
+    # List items and table rows keep their own lines; a piece of a split unit rejoins
+    # its predecessor with the whitespace that originally separated them.
+    separator = "\n" if all(_is_line_item(u) for u in units) else " "
+    parts: list[str] = []
+    for i, unit in enumerate(units):
+        if i:
+            gap = unit.gap if isinstance(unit, _Unit) else None
+            parts.append(separator if gap is None else gap)
+        parts.append(unit)
+    return "".join(parts)

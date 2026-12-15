@@ -1,5 +1,7 @@
 # Cognito
 
+[![CI](https://github.com/harikishore10/cognito-graphrag/actions/workflows/ci.yml/badge.svg)](https://github.com/harikishore10/cognito-graphrag/actions/workflows/ci.yml)
+
 A personal knowledge system built on GraphRAG. Save webpages from a Chrome extension, then search them and ask questions. Answers draw on keyword search, vector search and a knowledge graph together.
 
 > **Status: early development.** The architecture is settled and the build has started. See [Progress](#progress) for what works today.
@@ -58,6 +60,7 @@ flowchart LR
 - [ ] Chrome extension: Ask, Graph, Gaps and Stats tabs
 - [ ] JWT auth
 - [x] Evaluation harness: 43-question set, retrieval metrics per mode, LLM-judged answers, RAGAS export (`scripts/evaluate.py`)
+- [x] Evaluation framework: validated v2 dataset schema with evidence groups, graded metrics (precision, nDCG, multi-hop completion), per-category results, reproducible run records, run comparison ([docs/evaluation.md](docs/evaluation.md))
 - [ ] Baseline numbers on real embeddings and Bedrock, then hybrid + graph against them
 
 ## Run it
@@ -108,22 +111,27 @@ curl -N -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json" \
 
 ### Evaluation
 
-`backend/eval/dataset.jsonl` holds 43 questions over the demo corpus:
+`backend/eval/dataset.jsonl` holds 43 questions over the demo corpus, in the original v1 format:
 - 31 single-page questions
 - 9 multi-page questions, whose answer needs two or more pages (where the graph should help)
 - 3 off-topic questions that should be declined
 
+The loader also reads a v2 format with six categories: single, identifier, multi-hop, synthesis, unanswerable and off-topic. In v2, evidence groups say which pages a question needs. Every dataset is validated before a run.
+
 ```bash
 python scripts/evaluate.py --no-answers --label baseline-retrieval   # free: no model calls
 python scripts/evaluate.py --label baseline                          # + answers graded by an LLM judge
+python scripts/compare_runs.py eval/results/baseline-retrieval.json  # hybrid and BM25 vs vector
 ```
 
-The script reports:
-- **Retrieval,** for hybrid, vector-only and BM25-only: hit@5, recall@5 and MRR at page level, with recall broken out for multi-page questions.
-- **Answers:** faithfulness to the sources, correctness against the reference, citation rate, refusal rate on off-topic questions, and latency.
+The script reports, **per question category** (never pooled across categories):
+- **Retrieval,** for hybrid, vector-only and BM25-only, at page level:
+  - hit@5, recall@5 over evidence groups, precision@5, MRR and graded nDCG@5
+  - for multi-hop questions: all-required@5 and the rank at which the last needed page appears
+- **Answers:** faithfulness to the sources, correctness against the reference, citation rate and latency. For unanswerable and off-topic questions it reports abstention and false-answer rates instead.
 - **A suggested vector similarity threshold.**
 
-Results go to `backend/eval/results/`, including a `.ragas.jsonl` file for scoring with RAGAS.
+Each run writes a JSON record to `backend/eval/results/`, with a run ID, the dataset hash, a corpus snapshot ID and the retrieval settings, so runs can be compared. With answers, it also writes a `.ragas.jsonl` file for scoring with RAGAS. Schema, metric definitions and limitations: [docs/evaluation.md](docs/evaluation.md).
 
 ### Demo corpus
 

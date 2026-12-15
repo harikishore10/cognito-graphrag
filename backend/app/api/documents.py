@@ -25,6 +25,9 @@ class DocumentOut(BaseModel):
     status: Status
     error: str | None
     chunk_count: int
+    # Hash of the text that is currently chunked; evaluation runs hash these to identify
+    # the corpus they measured.
+    content_hash: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -37,6 +40,7 @@ class DocumentOut(BaseModel):
             status=doc.status,
             error=doc.error,
             chunk_count=doc.chunk_count,
+            content_hash=doc.content_hash,
             created_at=doc.created_at,
             updated_at=doc.updated_at,
         )
