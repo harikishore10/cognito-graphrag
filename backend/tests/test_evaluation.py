@@ -5,13 +5,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.evaluation.dataset import DatasetValidationError, EvalQuestion, load_dataset
 from app.evaluation.judge import Judge, parse_json
 from app.evaluation.metrics import hit_at_k, ranked_documents, recall_at_k, reciprocal_rank
 from app.evaluation.runner import (
-    Item,
     evaluate_answers,
     evaluate_retrieval,
-    load_dataset,
     markdown,
     ragas_rows,
     summarise,
@@ -38,13 +37,14 @@ def test_metrics_dedupe_pages_and_score_ranks():
 def test_shipped_dataset_is_valid():
     from pathlib import Path
 
-    items = load_dataset(Path(__file__).parents[1] / "eval" / "dataset.jsonl")
-    assert len(items) >= 40 and len({i.id for i in items}) == len(items)
-    kinds = {i.kind for i in items}
-    assert kinds == {"single", "multi", "unanswerable"}
-    assert all(len(i.relevant_urls) >= 2 for i in items if i.kind == "multi")
-    seed = (Path(__file__).parents[1] / "scripts" / "demo_urls.txt").read_text()
-    assert all(url in seed for i in items for url in i.relevant_urls)  # every page gets seeded
+    backend = Path(__file__).parents[1]
+    lines = (backend / "scripts" / "demo_urls.txt").read_text().splitlines()
+    seeded = [u for u in (line.split("#", 1)[0].strip() for line in lines) if u]
+    # Every evidence page must be seeded, or its questions can never be answered.
+    dataset = load_dataset(backend / "eval" / "dataset.jsonl", corpus_urls=seeded)
+    assert dataset.schema == "v1" and len(dataset) >= 40
+    assert set(dataset.categories()) == {"single", "multi_hop", "unanswerable"}
+    assert all(len(q.evidence_groups) >= 2 for q in dataset if q.category == "multi_hop")
 
 
 def test_dataset_rejects_inconsistent_rows(tmp_path):
@@ -54,7 +54,7 @@ def test_dataset_rejects_inconsistent_rows(tmp_path):
             {"id": "x", "kind": "single", "question": "q", "reference": None, "relevant_urls": []}
         )
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(DatasetValidationError):
         load_dataset(bad)
 
 
@@ -109,14 +109,14 @@ def test_runner_against_the_app(embedder):
     llm = FakeLLM()
     app = create_app(Settings(), store=MemoryStore(), embedder=embedder, llm=llm)
     items = [
-        Item(
+        EvalQuestion(
             "q1",
             "single",
             "How does Neo4j store data?",
             "As nodes and relationships.",
-            ["https://e.com/neo4j"],
+            (("https://e.com/neo4j",),),
         ),
-        Item("q2", "unanswerable", "What is the capital of Australia?", None, []),
+        EvalQuestion("q2", "unanswerable", "What is the capital of Australia?", None),
     ]
     with TestClient(app) as c:
         doc = c.post(
@@ -140,16 +140,22 @@ def test_runner_against_the_app(embedder):
         answers = evaluate_answers(c, items, judge)
 
     assert {r["mode"] for r in retrieval} == {"hybrid", "vector", "bm25"}
-    assert all(r["hit"] == 1.0 for r in retrieval)  # one page; every mode finds it
+    scored = [r for r in retrieval if r["id"] == "q1"]
+    assert len(scored) == 3 and all(r["hit"] == 1.0 for r in scored)  # every mode finds it
+    assert all("hit" not in r for r in retrieval if r["id"] == "q2")  # nothing to rank
     assert answers[0]["citations"] == [1] and answers[0]["verdict"]["correctness"] == 1.0
     assert answers[1]["verdict"]["declined"] is True
+    assert answers[1]["abstention"] == "abstained"
 
     summary = summarise(retrieval, answers, k=5)
-    assert summary["retrieval"]["hybrid"]["all"]["hit@5"] == 1.0
+    assert "all" not in summary["retrieval"]["hybrid"]  # no cross-category aggregate
+    assert summary["retrieval"]["hybrid"]["single"]["hit@5"] == 1.0
     assert summary["answers"]["single"]["faithfulness"] == 1.0
-    assert summary["answers"]["unanswerable"]["declined_rate"] == 1.0
+    assert summary["answers"]["unanswerable"]["abstention_rate"] == 1.0
+    assert summary["answers"]["unanswerable"]["false_answer_rate"] == 0.0
     table = markdown(summary)
-    assert "| hybrid | 1 | 1.00 |" in table and "### Answers" in table
+    assert "**single** (n=1)" in table and "| hybrid | 1.00 |" in table
+    assert "### Answers" in table
     assert ragas_rows(answers) == [
         {
             "user_input": "How does Neo4j store data?",
@@ -163,11 +169,11 @@ def test_runner_against_the_app(embedder):
 def test_threshold_suggestion():
     from app.evaluation.runner import suggest_threshold
 
-    sims = [{"kind": "single", "top": v} for v in (0.70, 0.72, 0.80, 0.85)] + [
-        {"kind": "unanswerable", "top": v} for v in (0.40, 0.50)
+    sims = [{"answerable": True, "top": v} for v in (0.70, 0.72, 0.80, 0.85)] + [
+        {"answerable": False, "top": v} for v in (0.40, 0.50)
     ]
     s = suggest_threshold(sims)
     assert s["separated"] and s["suggested"] == pytest.approx(0.6)
-    overlap = suggest_threshold(sims + [{"kind": "unanswerable", "top": 0.9}])
+    overlap = suggest_threshold(sims + [{"answerable": False, "top": 0.9}])
     assert not overlap["separated"] and overlap["suggested"] == 0.7
     assert suggest_threshold(sims[:4])["suggested"] is None
