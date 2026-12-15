@@ -5,11 +5,13 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.main import create_app
 from app.storage.memory import MemoryStore
-from tests.conftest import ARTICLE, article_html
+from tests.conftest import ARTICLE, FakeLLM, article_html
 
 
-def client(embedder, **settings):
-    app = create_app(Settings(**settings), store=MemoryStore(), embedder=embedder)
+def client(embedder, llm=None, **settings):
+    app = create_app(
+        Settings(**settings), store=MemoryStore(), embedder=embedder, llm=llm or FakeLLM()
+    )
     return TestClient(app)
 
 

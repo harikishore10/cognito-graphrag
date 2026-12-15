@@ -57,3 +57,39 @@ ARTICLE = [
     "Graph databases suit connected data such as social networks, fraud rings and "
     "knowledge graphs, where joins in a relational database would be expensive.",
 ]
+
+
+class FakeLLM:
+    """Streams a canned answer that cites [1]; records each prompt it was given."""
+
+    model_id = "fake-model"
+
+    def __init__(self, answer="Neo4j stores data as nodes and relationships [1].", error=None):
+        self.answer = answer
+        self.error = error
+        self.calls = []
+
+    async def stream(self, system, prompt, usage):
+        self.calls.append((system, prompt))
+        for word in self.answer.split(" "):
+            yield word + " "
+        if self.error:
+            raise self.error
+        usage.input_tokens, usage.output_tokens = len(prompt.split()), len(self.answer.split())
+        usage.stop_reason = "end_turn"
+
+
+@pytest.fixture
+def llm():
+    return FakeLLM()
+
+
+def parse_sse(body):
+    """[(event, data), ...] from a text/event-stream body."""
+    import json
+
+    events = []
+    for block in body.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        events.append((lines["event"], json.loads(lines["data"])))
+    return events

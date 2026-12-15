@@ -34,6 +34,10 @@ flowchart LR
 | spaCy first, LLM as fallback for relations | Most pages are processed without an LLM call. |
 | CPU-bound NLP in a process pool | Saving a page should not block the API. |
 | Answers streamed over SSE | The first words appear before generation finishes. |
+| Bedrock Converse API, model id in config | Claude Haiku 4.5 (India inference profile) by default; switching to Nova Lite is a config change. |
+| Context packed to a hard token budget | Whole parents in rank order, skipping any that overflow for smaller ones further down. Cost per answer is bounded. |
+| No model call when nothing matches | An empty source list gets a fixed "not in your pages" reply, so ungrounded answers are impossible and cost nothing. |
+| Answer cache keyed by a per-user corpus version | Saving or deleting a page bumps the version, which invalidates that user's cached answers. |
 | Parent-child chunks | ~128-token children are embedded and ranked; their ~384-token parents go to the LLM. Precise matching, enough context, and three parents fit the ~1,100-token budget. |
 | Title and section prefixed before embedding | A chunk like "It was released in 2019" stays findable. The stored text is unchanged. |
 | fastembed (ONNX) instead of sentence-transformers | Same bge-small model without PyTorch, so the API runs on a small instance. |
@@ -50,7 +54,7 @@ flowchart LR
 - [x] List and delete documents; demo corpus seeder (`scripts/seed_demo.py`)
 - [ ] Entity and relation extraction into Neo4j
 - [ ] Graph retrieval
-- [ ] Streamed answers with sources
+- [x] Streamed, cited answers from Amazon Bedrock over SSE (`POST /ask`), with answer and query-embedding caches
 - [ ] Chrome extension: Ask, Graph, Gaps and Stats tabs
 - [ ] JWT auth
 - [ ] Evaluation with RAGAS: vector-only against hybrid with graph
@@ -86,6 +90,19 @@ curl -X POST http://127.0.0.1:8000/search -H "Content-Type: application/json" \
   -d '{"query": "how does HNSW work?", "limit": 3}'
 # {"results": [{"title": ..., "section": ..., "text": <parent chunk>, "score": 0.0328,
 #               "matched": [{"text": <child chunk>, "ranks": {"vector": 1, "bm25": 1}}]}]}
+```
+
+### Asking a question
+
+Needs Bedrock access; see [docs/bedrock-setup.md](docs/bedrock-setup.md).
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json" \
+  -d '{"question": "Who introduced the transformer architecture?"}'
+# event: sources  data: {"sources": [{"n": 1, "title": ..., "url": ..., "text": ...}]}
+# event: token    data: {"text": "The transformer was introduced"}
+# ...
+# event: done     data: {"citations": [1], "cached": false, "usage": {...}, "latency_ms": 1840}
 ```
 
 ### Demo corpus

@@ -9,6 +9,7 @@ import uuid
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
 
+from app.cache import CorpusVersions
 from app.config import Settings
 from app.ingest.chunking import ParentChunk, chunk_document
 from app.ingest.embedding import Embedder
@@ -36,11 +37,13 @@ class IngestService:
         bm25: BM25Registry,
         settings: Settings,
         executor: Executor | None = None,
+        versions: CorpusVersions | None = None,
     ) -> None:
         self.store = store
         self.embedder = embedder
         self.bm25 = bm25
         self.settings = settings
+        self.versions = versions or CorpusVersions()
         # One worker: ONNX Runtime already uses every core for a batch, and a second
         # concurrent job would only double peak memory on a small instance.
         self._executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="ingest")
@@ -56,6 +59,7 @@ class IngestService:
         deleted = await self.store.delete(user_id, document_id)
         if deleted:
             self.bm25.for_user(user_id).remove_document(document_id)
+            self.versions.bump(user_id)
         return deleted
 
     def schedule(self, document_id: str) -> None:
@@ -95,6 +99,7 @@ class IngestService:
                 self.bm25.for_user(doc.user_id).upsert_document(
                     doc.id, [(c.id, c.text) for c in processed.chunks]
                 )
+                self.versions.bump(doc.user_id)
             else:
                 log.info(
                     "document %s was saved again while processing; dropped stale result", doc.id

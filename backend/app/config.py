@@ -31,6 +31,19 @@ class Settings(BaseSettings):
     search_candidates: int = 30
     rrf_k: int = 60
 
+    # Generation (Amazon Bedrock). The model id must be an inference profile for models
+    # that require one, e.g. Claude Haiku 4.5. Nova Lite from Mumbai: apac.amazon.nova-lite-v1:0
+    bedrock_region: str = "ap-south-1"
+    bedrock_model_id: str = "in.anthropic.claude-haiku-4-5-20251001-v1:0"
+    max_output_tokens: int = 512
+    temperature: float = 0.2
+    # Hard ceiling on source text sent to the model, counted with the bge tokenizer.
+    context_token_budget: int = 1100
+    ask_candidate_parents: int = 6
+    answer_cache_size: int = 256
+    answer_cache_ttl_seconds: int = 3600
+    query_embedding_cache_size: int = 512
+
     # Stand-in for JWT auth until it lands: every request acts as this user.
     dev_user_id: str = "dev"
 
