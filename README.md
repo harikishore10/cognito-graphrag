@@ -46,7 +46,8 @@ flowchart LR
 - [x] Rank fusion (`backend/app/retrieval/fusion.py`), with tests
 - [x] API skeleton with `/health`
 - [x] Save a webpage: extract, chunk, embed, store (`POST /documents`)
-- [ ] Vector and BM25 retrieval (BM25 index is built; query endpoint to come)
+- [x] Hybrid search: vector + BM25 in parallel, fused with RRF, grouped to parent chunks (`POST /search`)
+- [x] List and delete documents; demo corpus seeder (`scripts/seed_demo.py`)
 - [ ] Entity and relation extraction into Neo4j
 - [ ] Graph retrieval
 - [ ] Streamed answers with sources
@@ -81,7 +82,15 @@ curl -X POST http://127.0.0.1:8000/documents -H "Content-Type: application/json"
 # 202 {"id": "...", "status": "pending", ...}
 curl http://127.0.0.1:8000/documents/<id>
 # {"status": "ready", "chunk_count": 14, ...}
+curl -X POST http://127.0.0.1:8000/search -H "Content-Type: application/json" \
+  -d '{"query": "how does HNSW work?", "limit": 3}'
+# {"results": [{"title": ..., "section": ..., "text": <parent chunk>, "score": 0.0328,
+#               "matched": [{"text": <child chunk>, "ranks": {"vector": 1, "bm25": 1}}]}]}
 ```
+
+### Demo corpus
+
+With the API running, `python scripts/seed_demo.py` saves the 18 linked Wikipedia pages in `scripts/demo_urls.txt`.
 
 ## Author
 

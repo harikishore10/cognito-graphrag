@@ -1,10 +1,10 @@
 import time
 
+from fastapi.testclient import TestClient
+
 from app.config import Settings
 from app.main import create_app
 from app.storage.memory import MemoryStore
-from fastapi.testclient import TestClient
-
 from tests.conftest import ARTICLE, article_html
 
 
@@ -53,3 +53,26 @@ def test_unknown_document_is_404(embedder):
 def test_health(embedder):
     with client(embedder) as c:
         assert c.get("/health").json() == {"status": "ok"}
+
+
+def test_search_list_and_delete(embedder):
+    with client(embedder) as c:
+        doc_id = c.post(
+            "/documents", json={"url": "https://example.com/a", "html": article_html(ARTICLE)}
+        ).json()["id"]
+        wait_until_done(c, doc_id)
+
+        assert [d["id"] for d in c.get("/documents").json()] == [doc_id]
+
+        r = c.post("/search", json={"query": "Cypher query language", "limit": 3})
+        assert r.status_code == 200
+        [hit, *_] = r.json()["results"]
+        assert hit["document_id"] == doc_id and hit["url"] == "https://example.com/a"
+        assert hit["matched"][0]["ranks"]
+
+        assert c.post("/search", json={"query": "   "}).json()["results"] == []
+        assert c.post("/search", json={"query": "x", "limit": 50}).status_code == 422
+
+        assert c.delete(f"/documents/{doc_id}").status_code == 204
+        assert c.delete(f"/documents/{doc_id}").status_code == 404
+        assert c.post("/search", json={"query": "Cypher"}).json()["results"] == []

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 
 from app.storage.base import (
+    ChunkHit,
     ChunkRecord,
     Document,
     IndexedChunk,
@@ -123,6 +125,55 @@ class MemoryStore:
             if d.status in (Status.PENDING, Status.PROCESSING) and d.id in self._html
         ]
 
+    async def list_documents(self, user_id: str) -> list[Document]:
+        docs = [d for d in self._docs.values() if d.user_id == user_id]
+        return sorted(docs, key=lambda d: d.created_at, reverse=True)
+
+    async def delete(self, user_id: str, document_id: str) -> bool:
+        async with self._lock:
+            doc = self._docs.get(document_id)
+            if not doc or doc.user_id != user_id:
+                return False
+            del self._docs[document_id]
+            for table in (self._html, self.content, self.parents, self.chunks):
+                table.pop(document_id, None)
+            return True
+
+    async def vector_search(
+        self, user_id: str, embedding: Sequence[float], limit: int
+    ) -> list[str]:
+        scored = [
+            (_cosine(embedding, chunk.embedding), chunk.id)
+            for document_id, chunks in self.chunks.items()
+            if self._docs[document_id].user_id == user_id
+            for chunk in chunks
+        ]
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [chunk_id for _, chunk_id in scored[:limit]]
+
+    async def fetch_chunks(self, user_id: str, chunk_ids: Sequence[str]) -> dict[str, ChunkHit]:
+        wanted = set(chunk_ids)
+        hits = {}
+        for document_id, chunks in self.chunks.items():
+            doc = self._docs[document_id]
+            if doc.user_id != user_id:
+                continue
+            parents = {p.id: p for p in self.parents[document_id]}
+            for chunk in chunks:
+                if chunk.id in wanted:
+                    parent = parents[chunk.parent_id]
+                    hits[chunk.id] = ChunkHit(
+                        chunk.id,
+                        document_id,
+                        parent.id,
+                        chunk.text,
+                        parent.text,
+                        parent.section,
+                        doc.url,
+                        doc.title,
+                    )
+        return hits
+
     async def iter_chunks(self) -> AsyncIterator[IndexedChunk]:
         for document_id, chunks in list(self.chunks.items()):
             user_id = self._docs[document_id].user_id
@@ -136,3 +187,9 @@ class MemoryStore:
         doc = replace(doc, updated_at=datetime.now(UTC), **changes)
         self._docs[doc.id] = doc
         return doc
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norm if norm else 0.0

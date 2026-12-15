@@ -27,6 +27,10 @@ class Settings(BaseSettings):
 
     max_html_bytes: int = 5_000_000
 
+    # How many chunks each retriever returns before fusion.
+    search_candidates: int = 30
+    rrf_k: int = 60
+
     # Stand-in for JWT auth until it lands: every request acts as this user.
     dev_user_id: str = "dev"
 

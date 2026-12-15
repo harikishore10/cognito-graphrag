@@ -52,6 +52,12 @@ class IngestService:
         self.schedule(doc.id)
         return doc
 
+    async def delete(self, user_id: str, document_id: str) -> bool:
+        deleted = await self.store.delete(user_id, document_id)
+        if deleted:
+            self.bm25.for_user(user_id).remove_document(document_id)
+        return deleted
+
     def schedule(self, document_id: str) -> None:
         task = asyncio.create_task(self.process(document_id), name=f"ingest:{document_id}")
         self._tasks.add(task)
