@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
@@ -14,6 +14,8 @@ router = APIRouter(tags=["search"])
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
     limit: int = Field(default=5, ge=1, le=20)
+    # Single-retriever modes exist for evaluation; the app always uses hybrid.
+    mode: Literal["hybrid", "vector", "bm25"] = "hybrid"
 
 
 class MatchedChunkOut(BaseModel):
@@ -21,6 +23,7 @@ class MatchedChunkOut(BaseModel):
     text: str
     score: float
     ranks: dict[str, int]
+    similarity: float | None
 
 
 class SearchHitOut(BaseModel):
@@ -54,7 +57,8 @@ async def search(body: SearchRequest, service: Search, user_id: UserId) -> Searc
     their rank in each retriever, which shows why the result came back.
     """
     query = body.query.strip()
-    hits = await service.search(user_id, query, body.limit) if query else []
+    retrievers = ("vector", "bm25") if body.mode == "hybrid" else (body.mode,)
+    hits = await service.search(user_id, query, body.limit, retrievers) if query else []
     return SearchResponse(
         query=query,
         results=[SearchHitOut.model_validate(h, from_attributes=True) for h in hits],

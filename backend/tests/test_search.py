@@ -71,3 +71,23 @@ async def test_deleted_document_disappears_from_both_retrievers(embedder):
 async def test_no_documents_no_results(embedder):
     search = SearchService(MemoryStore(), embedder, BM25Registry())
     assert await search.search("u1", "anything") == []
+
+
+async def test_single_retriever_modes(embedder):
+    _, search = await setup(embedder)
+    for mode in ("vector", "bm25"):
+        hits = await search.search("u1", "Cypher declarative query language", retrievers=(mode,))
+        assert hits and all(set(m.ranks) == {mode} for h in hits for m in h.matched)
+    with pytest.raises(ValueError):
+        await search.search("u1", "x", retrievers=())
+    with pytest.raises(ValueError):
+        await search.search("u1", "x", retrievers=("graph",))
+
+
+async def test_min_similarity_drops_unrelated_vector_hits(embedder):
+    ingest, search = await setup(embedder)
+    hits = await search.search("u1", "zebra savanna migration", retrievers=("vector",))
+    assert hits and all(m.similarity is not None for h in hits for m in h.matched)
+    strict = SearchService(ingest.store, embedder, ingest.bm25, min_similarity=0.5)
+    assert await strict.search("u1", "zebra savanna migration", retrievers=("vector",)) == []
+    assert await strict.search("u1", "Cypher declarative query language")

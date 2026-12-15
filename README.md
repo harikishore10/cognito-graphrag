@@ -57,7 +57,8 @@ flowchart LR
 - [x] Streamed, cited answers from Amazon Bedrock over SSE (`POST /ask`), with answer and query-embedding caches
 - [ ] Chrome extension: Ask, Graph, Gaps and Stats tabs
 - [ ] JWT auth
-- [ ] Evaluation with RAGAS: vector-only against hybrid with graph
+- [x] Evaluation harness: 43-question set, retrieval metrics per mode, LLM-judged answers, RAGAS export (`scripts/evaluate.py`)
+- [ ] Baseline numbers on real embeddings and Bedrock, then hybrid + graph against them
 
 ## Run it
 
@@ -104,6 +105,25 @@ curl -N -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json" \
 # ...
 # event: done     data: {"citations": [1], "cached": false, "usage": {...}, "latency_ms": 1840}
 ```
+
+### Evaluation
+
+`backend/eval/dataset.jsonl` holds 43 questions over the demo corpus:
+- 31 single-page questions
+- 9 multi-page questions, whose answer needs two or more pages (where the graph should help)
+- 3 off-topic questions that should be declined
+
+```bash
+python scripts/evaluate.py --no-answers --label baseline-retrieval   # free: no model calls
+python scripts/evaluate.py --label baseline                          # + answers graded by an LLM judge
+```
+
+The script reports:
+- **Retrieval,** for hybrid, vector-only and BM25-only: hit@5, recall@5 and MRR at page level, with recall broken out for multi-page questions.
+- **Answers:** faithfulness to the sources, correctness against the reference, citation rate, refusal rate on off-topic questions, and latency.
+- **A suggested vector similarity threshold.**
+
+Results go to `backend/eval/results/`, including a `.ragas.jsonl` file for scoring with RAGAS.
 
 ### Demo corpus
 
